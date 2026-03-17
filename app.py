@@ -1,6 +1,9 @@
 import os
 import logging
-from flask import Flask, request, jsonify
+from flask import Flask, Blueprint, request, jsonify
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+
 from groq import Groq
 from dotenv import load_dotenv
 
@@ -8,6 +11,17 @@ from dotenv import load_dotenv
 load_dotenv()
 
 app = Flask(__name__)
+api_bp = Blueprint('api', __name__, url_prefix='/api')
+
+# Setup Rate Limiting
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    default_limits=["100 per day", "30 per hour"],
+    storage_uri="memory://",
+)
+
+
 
 # Security: Set max content length to 1MB to prevent large payload attacks
 app.config['MAX_CONTENT_LENGTH'] = 1 * 1024 * 1024
@@ -47,14 +61,23 @@ Tu objetivo es devolver un objeto JSON estrictamente válido con la siguiente es
   "category": string (DEBES elegir una de la lista 'categories' proporcionada),
   "suggested_category": string (opcional: si ninguna categoría encaja bien, sugiere una nueva aquí, sino null),
   "type": string (debe ser obligatoriamente "ingreso" o "egreso"),
-  "is_subscription": boolean (true si parece un pago recurrente como Netflix, Spotify, gym, etc.)
+  "is_subscription": boolean (true si parece un pago recurrente como Netflix, Spotify, gym, etc.),
+  "msi_total": number (cantidad total de mensualidades si es a meses sin intereses, sino null),
+  "msi_current": number (el número de la mensualidad actual si el texto lo indica, ej: '1/12' es 1, 'pago 2 de 6' es 2. Si es compra inicial y hay MSI, es 1. Sino null)
 }
 
 Reglas críticas:
 1. El campo "category" es OBLIGATORIO y debe pertenecer a la lista proporcionada. Elige la que mejor encaje.
 2. Si es una compra o pago, el "type" es "egreso". Si es un depósito o transferencia recibida, es "ingreso".
 3. NO inventes datos. Si un campo no se puede determinar razonablemente, usa null (excepto type y category).
-4. No devuelvas explicaciones ni texto adicional, solo el JSON.
+4. MSI (Meses Sin Intereses):
+- Busca patrones como "1/12", "mes 3 de 6", "compra a 12 meses", "6 msi", "Compra diferida", "Diferida a 12 meses", "Meses Sin Intereses".
+- Si ves "Compra diferida" o "Diferida a X", es definitivamente MSI.
+- Si se detecta MSI, los campos "msi_total" y "msi_current" son CRÍTICOS y deben ser inferidos.
+- amount: Si es un estado de cuenta que muestra una lista de transacciones, el monto suele ser el pago mensual. Si es un recibo de compra, el monto suele ser el TOTAL. La IA debe inferir del contexto.
+- msi_total: Número total de mensualidades.
+- msi_current: El número de la mensualidad actual (por defecto 1 si no se especifica pero se detecta MSI).
+5. Output: SOLO JSON válido. Sin bloques de markdown.
 """
 
 def call_llm(context):
@@ -86,8 +109,10 @@ def call_llm(context):
     
     return chat_completion.choices[0].message.content.strip()
 
-@app.route('/classify', methods=['POST'])
+@api_bp.route('/classify', methods=['POST'])
+@limiter.limit("5 per minute")  # Specific limit for this expensive endpoint
 def classify():
+
     try:
         data = request.json
         if not data:
@@ -119,9 +144,21 @@ def classify():
         logging.error(f"Error during classification: {type(e).__name__}")
         return jsonify({"status": "error", "message": "Internal processing error"}), 500
 
-@app.route('/health', methods=['GET'])
+@api_bp.route('/health', methods=['GET'])
+@limiter.exempt
 def health():
     return jsonify({"status": "ok"}), 200
+
+# Register Blueprint
+app.register_blueprint(api_bp)
+
+@app.errorhandler(429)
+def ratelimit_handler(e):
+    return jsonify({
+        "status": "error",
+        "message": f"Rate limit exceeded: {e.description}"
+    }), 429
+
 
 if __name__ == '__main__':
     # For local development; for production use gunicorn + Nginx
